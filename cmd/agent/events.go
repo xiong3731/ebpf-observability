@@ -1,18 +1,23 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"sync/atomic"
+
+	identitycache "ebpf-observability/pkg/cache"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/ringbuf"
 )
 
 // readEvents 在独立 goroutine 中阻塞读取；reader.Close() 会唤醒 Read。
-func readEvents(reader *ringbuf.Reader) error {
+// queue chan<- 表示本函数只负责发送；dropped 是用户态入队失败计数。
+func readEvents(reader *ringbuf.Reader, queue chan<- bpfPacketEvent, dropped *atomic.Uint64) error {
 	var event bpfPacketEvent
 	eventSize := binary.Size(event)
 	for {
@@ -30,16 +35,41 @@ func readEvents(reader *ringbuf.Reader) error {
 		if _, err := binary.Decode(record.RawSample, binary.LittleEndian, &event); err != nil {
 			return fmt.Errorf("解码事件: %w", err)
 		}
-		src := netip.AddrPortFrom(netip.AddrFrom4(event.SrcIp), event.SrcPort)
-		dst := netip.AddrPortFrom(netip.AddrFrom4(event.DstIp), event.DstPort)
-		slog.Info("packet",
-			"point", observationPointName(event.Point),
-			"ifindex", event.Ifindex,
-			"src", src.String(), "dst", dst.String(),
-			"proto", event.Protocol, "len", event.Length,
-			"tcp_flags", fmt.Sprintf("0x%02x", event.TcpFlags),
-			"ktime_ns", event.TimestampNs,
-		)
+		// channel 复制结构体值，不传反复复用的 &event 指针。
+		// 富化或日志慢时丢弃并计数，避免阻塞 ringbuf 读取。
+		select {
+		case queue <- event:
+		default: // 队列满时立刻进入此分支，不等待日志线程消费。
+			dropped.Add(1)
+		}
+	}
+}
+
+// logEvents 只查用户态索引，不访问 API、不修改 informer 对象。
+// queue <-chan 表示只接收；它是 Go channel，与内核 BPF ringbuf 是两个队列。
+func logEvents(ctx context.Context, queue <-chan bpfPacketEvent, index *identitycache.Index) {
+	for {
+		select {
+		case <-ctx.Done():
+			return // 退出时不保证处理完队列中剩余的事件。
+		case event := <-queue:
+			// IP + 端口构成两端地址；查询身份时只用 IP，不使用端口。
+			srcIP := netip.AddrFrom4(event.SrcIp)
+			dstIP := netip.AddrFrom4(event.DstIp)
+			source := index.Lookup(srcIP)
+			destination := index.Lookup(dstIP)
+			src := netip.AddrPortFrom(srcIP, event.SrcPort)
+			dst := netip.AddrPortFrom(dstIP, event.DstPort)
+			// 原始五元组保留，身份是附加信息；未命中仍打印 unknown。
+			slog.Info("packet",
+				"point", observationPointName(event.Point), "ifindex", event.Ifindex,
+				"src", src.String(), "dst", dst.String(),
+				"src_identity", source.String(), "src_workload", source.Workload(),
+				"dst_identity", destination.String(), "dst_workload", destination.Workload(),
+				"proto", event.Protocol, "len", event.Length,
+				"tcp_flags", fmt.Sprintf("0x%02x", event.TcpFlags), "ktime_ns", event.TimestampNs,
+			)
+		}
 	}
 }
 

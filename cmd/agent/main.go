@@ -10,8 +10,12 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
+
+	identitycache "ebpf-observability/pkg/cache"
+	"ebpf-observability/pkg/k8s"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -177,6 +181,28 @@ func (at *attacher) sync(links []netlink.Link, nodeIface string, objs *bpfObject
 }
 
 func run() error {
+	// informer 等后台任务，它们也需要知道什么时候退出
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	// 初始元数据同步完成后才开始采集，避免启动时全是 unknown。
+	client, err := k8s.NewClient()
+	if err != nil {
+		return err
+	}
+	index := identitycache.New()
+	// Downward API 注入 NODE_NAME / NODE_IP；Watcher 负责填表，富化线程负责查表。
+	nodeName := os.Getenv("NODE_NAME")
+	nodeIP := os.Getenv("NODE_IP")
+	metadata, err := k8s.NewWatcher(client, nodeName, nodeIP, index)
+	if err != nil {
+		return err
+	}
+	if err := metadata.Start(ctx); err != nil { // 等初始缓存和首份身份索引就绪。
+		return err
+	}
+	defer metadata.Close()
+
 	objs := &bpfObjects{}
 	if err := loadBpfObjects(objs, nil); err != nil {
 		return fmt.Errorf("加载 BPF: %w", err)
@@ -186,9 +212,6 @@ func run() error {
 
 	at := newAttacher()
 	defer at.closeAll()
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	// 只算一次：某轮 RouteGet 临时失败不应该导致节点口被卸载
 	nodeIface, err := defaultOutgoingIface()
@@ -210,11 +233,23 @@ func run() error {
 		return fmt.Errorf("打开 ringbuf: %w", err)
 	}
 	readerErr := make(chan error, 1)
+	// 用户态队列：ringbuf 读取线程只解码和入队，慢日志交给另一个 goroutine。
+	eventQueue := make(chan bpfPacketEvent, 1024)
+	var enrichDrops atomic.Uint64 // 用户态队列满的次数，区别于内核 event_drops。
+	// 子 context 方便读取报错时也能单独停止富化任务。
+	enrichCtx, cancelEnricher := context.WithCancel(ctx)
+	var enrichWG sync.WaitGroup
+	enrichWG.Add(1)
+	go func() {
+		defer enrichWG.Done()
+		logEvents(enrichCtx, eventQueue, index)
+	}()
 	var readerWG sync.WaitGroup
 	readerWG.Add(1)
 	go func() {
 		defer readerWG.Done()
-		readerErr <- readEvents(reader)
+		err := readEvents(reader, eventQueue, &enrichDrops)
+		readerErr <- err
 	}()
 	defer func() {
 		// 先停止产生事件，再 Close 唤醒阻塞读取，等待 goroutine 退出。
@@ -223,6 +258,8 @@ func run() error {
 			slog.Warn("关闭 ringbuf 失败", "err", err)
 		}
 		readerWG.Wait()
+		cancelEnricher() // 读取已停止，再通知富化任务退出；剩余队列不保证清空。
+		enrichWG.Wait()
 	}()
 	slog.Info("ringbuf 已就绪", "mode", "逐包教学模式", "capacity_bytes", reader.BufferSize())
 	at.sync(links, nodeIface, objs)
@@ -244,6 +281,8 @@ func run() error {
 			return fmt.Errorf("ringbuf 读取意外结束")
 		case <-statsTicker.C:
 			logEventDrops(objs.EventDrops)
+			slog.Info("富化队列状态", "queued", len(eventQueue), "capacity", cap(eventQueue),
+				"enrich_dropped_total", enrichDrops.Load())
 		case <-ticker.C:
 			links, err := netlink.LinkList()
 			if err != nil {

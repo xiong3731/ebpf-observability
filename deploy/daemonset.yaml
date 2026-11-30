@@ -32,8 +32,8 @@ spec:
       labels:
         app.kubernetes.io/name: ebpf-obs-agent
     spec:
-      # 现在没有 RBAC —— agent 只用 netlink 和 eBPF，不碰 k8s API。
-      # Phase 4 要读 Pod 元数据时再加 ServiceAccount + ClusterRole。
+      # Phase 3：读取 Pod、Namespace 和 workload 元数据。
+      serviceAccountName: ebpf-obs-agent
 
       # ── 为什么必须 hostNetwork ──────────────────────────────────
       # Layer 0（接口绑定）要枚举"宿主机 netns 里所有 Pod 的 veth"。
@@ -80,8 +80,7 @@ spec:
             privileged: true
 
           env:
-            # Phase 4 用：服务端过滤 spec.nodeName == NODE_NAME，
-            #           以及用 status.podIP != NODE_IP 排除 hostNetwork Pod
+            # Phase 3：本节点 Pod selector 和节点 IP 身份；hostNetwork 在本地排除。
             - name: NODE_NAME
               valueFrom:
                 fieldRef:

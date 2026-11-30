@@ -30,8 +30,8 @@ spec:
         app.kubernetes.io/name: ebpf-obs-agent
         app.kubernetes.io/variant: hostpath
     spec:
-      # 现在没有 RBAC —— agent 只用 netlink 和 eBPF，不碰 k8s API，
-      # 用 default ServiceAccount 就够了。Phase 4 要读 Pod 元数据时再加。
+      # Phase 3：读取 Pod、Namespace 和 workload 元数据。
+      serviceAccountName: ebpf-obs-agent
       hostNetwork: true
       hostPID: true
 
