@@ -54,6 +54,7 @@ ssh root@worker-01 'chmod 0755 /opt/ebpf-obs/agent.new && mv -f /opt/ebpf-obs/ag
 ```bash
 kubectl apply -f deploy/namespace.yaml
 kubectl apply -f deploy/rbac.yaml
+kubectl apply -f deploy/configmap.yaml
 kubectl apply -f deploy/daemonset-hostpath.yaml
 kubectl -n ebpf-obs rollout status daemonset/ebpf-obs-agent --timeout=120s
 ```
@@ -75,6 +76,24 @@ kubectl -n ebpf-obs logs -f daemonset/ebpf-obs-agent --tail=50
 | `src_workload` / `dst_workload` | 关联到的控制器，例如 `Deployment/api`。owner 解析失败时保留 Pod 身份。 |
 | `dropped_total` / `enrich_dropped_total` | 分别统计内核上报失败和用户态队列满导致的观测事件丢失。这两个值用于判断观测链路是否积压。 |
 
+### 为未知地址配置兜底规则
+
+编辑 [deploy/configmap.yaml](deploy/configmap.yaml) 中的 `data.config.yaml`，加入实际需要的规则。例如：
+
+```yaml
+fallback:
+  - name: external-api
+    cidr: 203.0.113.0/24
+    label: external/api
+  - name: mysql
+    port: 3306
+    label: service/mysql
+```
+
+每条规则填写唯一的 `name`、`label`，以及 `cidr` 或 `port` 其中一项。源和目的端点各自匹配，顺序是 Kubernetes 身份 → 最长 CIDR 前缀 → 精确端口 → `unknown`。同等优先级按规则名排序。命中时，标签写入对应的 `identity` 字段，规则名写入 `src_fallback_rule` 或 `dst_fallback_rule`。
+
+用 `kubectl apply -f deploy/configmap.yaml` 更新规则。Kubernetes 将修改同步到挂载目录后，agent 会在下一轮 5 秒检查中加载它，无需重启。无效配置会记录错误，并保留上一份有效规则。初始规则为空，也可以用 `fallback: []` 清空配置。
+
 ## 工作原理
 
 ```mermaid
@@ -93,7 +112,7 @@ flowchart LR
 ## 当前限制与路线图
 
 - 当前只解析 IPv4 TCP，并按观测点逐包上报。同一报文可能出现在多个网卡上，高流量也可能造成事件积压。
-- 目前通过 agent 日志消费事件。按流聚合上报、未知地址的自定义归类规则，以及基于 LPM trie 的可选内核过滤仍在规划中。
+- 目前通过 agent 日志消费事件。按流聚合上报和基于 LPM trie 的可选内核过滤仍在规划中。
 - Kubernetes 身份关联已有本地测试。不同内核和 CNI 的兼容性需要在目标集群验证。
 
 ## 开发与贡献

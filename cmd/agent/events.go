@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	identitycache "ebpf-observability/pkg/cache"
+	"ebpf-observability/pkg/fallback"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/ringbuf"
@@ -45,9 +46,9 @@ func readEvents(reader *ringbuf.Reader, queue chan<- bpfPacketEvent, dropped *at
 	}
 }
 
-// logEvents 只查用户态索引，不访问 API、不修改 informer 对象。
+// logEvents 用本地索引和规则为事件补充身份。
 // queue <-chan 表示只接收；它是 Go channel，与内核 BPF ringbuf 是两个队列。
-func logEvents(ctx context.Context, queue <-chan bpfPacketEvent, index *identitycache.Index) {
+func logEvents(ctx context.Context, queue <-chan bpfPacketEvent, index *identitycache.Index, fallbackFile *fallback.File) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -56,21 +57,34 @@ func logEvents(ctx context.Context, queue <-chan bpfPacketEvent, index *identity
 			// IP + 端口构成两端地址；查询身份时只用 IP，不使用端口。
 			srcIP := netip.AddrFrom4(event.SrcIp)
 			dstIP := netip.AddrFrom4(event.DstIp)
-			source := index.Lookup(srcIP)
-			destination := index.Lookup(dstIP)
 			src := netip.AddrPortFrom(srcIP, event.SrcPort)
 			dst := netip.AddrPortFrom(dstIP, event.DstPort)
-			// 原始五元组保留，身份是附加信息；未命中仍打印 unknown。
+			rules := fallbackFile.Snapshot()
+			sourceIdentity, sourceWorkload, sourceRule := describeEndpoint(src, index, rules)
+			destinationIdentity, destinationWorkload, destinationRule := describeEndpoint(dst, index, rules)
 			slog.Info("packet",
 				"point", observationPointName(event.Point), "ifindex", event.Ifindex,
 				"src", src.String(), "dst", dst.String(),
-				"src_identity", source.String(), "src_workload", source.Workload(),
-				"dst_identity", destination.String(), "dst_workload", destination.Workload(),
+				"src_identity", sourceIdentity, "src_workload", sourceWorkload, "src_fallback_rule", sourceRule,
+				"dst_identity", destinationIdentity, "dst_workload", destinationWorkload, "dst_fallback_rule", destinationRule,
 				"proto", event.Protocol, "len", event.Length,
 				"tcp_flags", fmt.Sprintf("0x%02x", event.TcpFlags), "ktime_ns", event.TimestampNs,
 			)
 		}
 	}
+}
+
+// 优先使用 Kubernetes 身份。规则匹配只补充端点名称。
+func describeEndpoint(endpoint netip.AddrPort, index *identitycache.Index, rules fallback.Rules) (identity, workload, ruleName string) {
+	found := index.Lookup(endpoint.Addr())
+	if found.Pod != "" || found.Node != "" {
+		return found.String(), found.Workload(), ""
+	}
+	match, matched := rules.Lookup(endpoint)
+	if matched {
+		return match.Label, "unknown", match.Name
+	}
+	return "unknown", "unknown", ""
 }
 
 func observationPointName(point uint8) string {

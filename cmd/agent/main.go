@@ -15,6 +15,7 @@ import (
 	"time"
 
 	identitycache "ebpf-observability/pkg/cache"
+	"ebpf-observability/pkg/fallback"
 	"ebpf-observability/pkg/k8s"
 
 	"github.com/cilium/ebpf"
@@ -203,6 +204,11 @@ func run() error {
 	}
 	defer metadata.Close()
 
+	// 首次加载规则，之后主循环定期检查 ConfigMap 挂载的文件。
+	fallbackPath := os.Getenv("FALLBACK_CONFIG")
+	fallbackFile := fallback.NewFile(fallbackPath)
+	reloadFallbackRules(fallbackFile)
+
 	objs := &bpfObjects{}
 	if err := loadBpfObjects(objs, nil); err != nil {
 		return fmt.Errorf("加载 BPF: %w", err)
@@ -242,7 +248,7 @@ func run() error {
 	enrichWG.Add(1)
 	go func() {
 		defer enrichWG.Done()
-		logEvents(enrichCtx, eventQueue, index)
+		logEvents(enrichCtx, eventQueue, index, fallbackFile)
 	}()
 	var readerWG sync.WaitGroup
 	readerWG.Add(1)
@@ -280,6 +286,7 @@ func run() error {
 			}
 			return fmt.Errorf("ringbuf 读取意外结束")
 		case <-statsTicker.C:
+			reloadFallbackRules(fallbackFile)
 			logEventDrops(objs.EventDrops)
 			slog.Info("富化队列状态", "queued", len(eventQueue), "capacity", cap(eventQueue),
 				"enrich_dropped_total", enrichDrops.Load())
@@ -291,6 +298,17 @@ func run() error {
 			}
 			at.sync(links, nodeIface, objs)
 		}
+	}
+}
+
+func reloadFallbackRules(file *fallback.File) {
+	changed, err := file.Reload()
+	if err != nil {
+		slog.Warn("兜底规则加载失败，保留上次有效配置", "err", err)
+		return
+	}
+	if changed {
+		slog.Info("兜底规则已加载")
 	}
 }
 

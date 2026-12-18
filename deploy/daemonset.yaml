@@ -80,6 +80,8 @@ spec:
             privileged: true
 
           env:
+            - name: FALLBACK_CONFIG
+              value: /etc/ebpf-obs/config.yaml
             # Phase 3：本节点 Pod selector 和节点 IP 身份；hostNetwork 在本地排除。
             - name: NODE_NAME
               valueFrom:
@@ -91,6 +93,9 @@ spec:
                   fieldPath: status.hostIP
 
           volumeMounts:
+            - name: fallback-config
+              mountPath: /etc/ebpf-obs
+              readOnly: true
             # bpf_link 的引用由 fd 持有，进程退出自动卸载。
             # 挂 bpffs 是为了以后要 pin 对象时不用改 manifest。
             - name: bpffs
@@ -113,6 +118,10 @@ spec:
               memory: 512Mi
 
       volumes:
+        - name: fallback-config
+          configMap:
+            name: ebpf-obs-config
+            optional: true
         - name: bpffs
           hostPath:
             path: /sys/fs/bpf

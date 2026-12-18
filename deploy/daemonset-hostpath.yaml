@@ -56,6 +56,8 @@ spec:
             privileged: true
 
           env:
+            - name: FALLBACK_CONFIG
+              value: /etc/ebpf-obs/config.yaml
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
@@ -66,6 +68,9 @@ spec:
                   fieldPath: status.hostIP
 
           volumeMounts:
+            - name: fallback-config
+              mountPath: /etc/ebpf-obs
+              readOnly: true
             - name: agent-bin
               mountPath: /opt/ebpf-obs
               readOnly: true
@@ -78,6 +83,10 @@ spec:
               readOnly: true
 
       volumes:
+        - name: fallback-config
+          configMap:
+            name: ebpf-obs-config
+            optional: true
         - name: agent-bin
           hostPath:
             # 先把二进制 scp 到这里（见 README）
